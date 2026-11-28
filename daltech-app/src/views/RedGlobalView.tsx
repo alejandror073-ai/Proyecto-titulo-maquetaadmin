@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import type { ServerRole, ConnectionProtocol } from '../types/network';
+import { checkServer } from '../services/monitorService';
+import type { MonitorResult } from '../services/monitorService';
 import {
   Server,
   Building2,
@@ -41,6 +43,10 @@ export const RedGlobalView: React.FC = () => {
   const [orgPlan, setOrgPlan] = useState('SaaS Enterprise');
   const [orgIp, setOrgIp] = useState('10.50.1.10');
   const [orgRegion, setOrgRegion] = useState('Santiago · Datacenter');
+  const [orgMonitorUrl, setOrgMonitorUrl] = useState('');
+  const [orgMonitorKey, setOrgMonitorKey] = useState('');
+  const [isTesting, setIsTesting] = useState(false);
+  const [testResult, setTestResult] = useState<MonitorResult | null>(null);
 
   const [srvTenantId, setSrvTenantId] = useState<number>(tenants[0]?.id_tenant || 1);
   const [srvName, setSrvName] = useState('');
@@ -79,10 +85,22 @@ export const RedGlobalView: React.FC = () => {
   const handleCreateOrg = (e: React.FormEvent) => {
     e.preventDefault();
     if (!orgName.trim()) return;
-    addOrganization(orgName, orgRut, orgPlan, orgIp, orgRegion);
+    addOrganization(orgName, orgRut, orgPlan, orgIp, orgRegion, orgMonitorUrl, orgMonitorKey);
     setOrgName('');
     setOrgRut('');
+    setOrgMonitorUrl('');
+    setOrgMonitorKey('');
+    setTestResult(null);
     setShowOrgModal(false);
+  };
+
+  const handleTestConnection = async () => {
+    if (!orgMonitorUrl.trim() || !orgMonitorKey.trim()) return;
+    setIsTesting(true);
+    setTestResult(null);
+    const result = await checkServer(orgMonitorUrl, orgMonitorKey);
+    setTestResult(result);
+    setIsTesting(false);
   };
 
   const handleCreateServer = (e: React.FormEvent) => {
@@ -276,8 +294,11 @@ export const RedGlobalView: React.FC = () => {
                 <div key={srv.id} className="grid grid-cols-1 md:grid-cols-12 gap-3 px-4 py-3 items-center">
                   <div className="md:col-span-4 min-w-0">
                     <div className="flex items-center space-x-2">
-                      <span className={`w-2 h-2 rounded-full shrink-0 ${srv.status === 'ONLINE' ? 'bg-emerald-500' : 'bg-red-500'}`} />
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${srv.status === 'ONLINE' ? 'bg-emerald-500' : srv.status === 'DEGRADED' || srv.status === 'SYNCING' ? 'bg-amber-500' : 'bg-red-500'}`} />
                       <span className="text-xs font-mono font-semibold text-slate-900 dark:text-white truncate">{srv.name}</span>
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-semibold shrink-0 ${srv.monitorUrl ? 'bg-cyan-100 text-cyan-700 dark:bg-cyan-950 dark:text-cyan-400' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}>
+                        {srv.monitorUrl ? 'EN VIVO' : 'SIMULADO'}
+                      </span>
                     </div>
                     <div className="text-[11px] text-slate-500 ml-4 truncate">
                       {getTenantName(srv.id_tenant)} · {srv.role}
@@ -290,18 +311,22 @@ export const RedGlobalView: React.FC = () => {
                   <div className="md:col-span-3 min-w-0">
                     <div className="text-xs text-slate-700 dark:text-slate-300 truncate">{srv.region}</div>
                     <div className="text-[11px] font-mono text-slate-500">
-                      {srv.status === 'OFFLINE' ? 'Sin respuesta' : `${srv.latencyMs} ms · CPU ${srv.cpuPct}%`}
+                      {srv.status === 'OFFLINE' ? (srv.lastError || 'Sin respuesta') : srv.status === 'SYNCING' ? 'Conectando…' : `${srv.latencyMs} ms · CPU ${srv.cpuPct}%`}
+                      {srv.status === 'DEGRADED' && srv.lastError ? ` · ${srv.lastError}` : ''}
                     </div>
                   </div>
                   <div className="md:col-span-2 flex items-center md:justify-end space-x-2">
                     <span className={`text-[10px] px-2 py-0.5 rounded border font-medium ${
                       srv.status === 'ONLINE'
                         ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-400 dark:border-emerald-800/50'
+                        : srv.status === 'DEGRADED' || srv.status === 'SYNCING'
+                        ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-400 dark:border-amber-800/50'
                         : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/60 dark:text-red-400 dark:border-red-800/50'
                     }`}>
                       {srv.status}
                     </span>
                     <button
+                      title={srv.monitorUrl ? 'Reintentar conexión' : 'Encender / apagar (simulado)'}
                       onClick={() => toggleServerStatus(srv.id)}
                       className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                     >
@@ -430,6 +455,59 @@ export const RedGlobalView: React.FC = () => {
                     <option>SaaS Corporate Plus</option>
                     <option>SaaS Standard</option>
                   </select>
+                </div>
+              </div>
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="text-[11px] text-slate-500">
+                  Conexión real (opcional): si completas estos dos campos, el estado, la latencia y el consumo se leen del servidor en vivo cada 30 segundos.
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">URL del servidor (API)</label>
+                  <input
+                    type="url"
+                    value={orgMonitorUrl}
+                    onChange={e => { setOrgMonitorUrl(e.target.value); setTestResult(null); }}
+                    placeholder="https://fixia-api.onrender.com"
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Código de conexión</label>
+                  <input
+                    type="password"
+                    value={orgMonitorKey}
+                    onChange={e => { setOrgMonitorKey(e.target.value); setTestResult(null); }}
+                    placeholder="El código que configuraste en el servidor"
+                    autoComplete="off"
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-slate-900 dark:text-white font-mono focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleTestConnection}
+                    disabled={isTesting || !orgMonitorUrl.trim() || !orgMonitorKey.trim()}
+                    className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium disabled:opacity-50 cursor-pointer"
+                  >
+                    {isTesting ? 'Probando…' : 'Probar conexión'}
+                  </button>
+                  {testResult && (
+                    <span
+                      className={
+                        testResult.status === 'OFFLINE'
+                          ? 'text-red-600 dark:text-red-400'
+                          : testResult.status === 'DEGRADED'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }
+                    >
+                      {testResult.status === 'OFFLINE'
+                        ? `✗ ${testResult.error}`
+                        : testResult.status === 'DEGRADED'
+                        ? `! ${testResult.error || 'Respuesta lenta'} (${testResult.latencyMs} ms)`
+                        : `✓ Conectado · ${testResult.latencyMs} ms`}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="pt-2 flex justify-end space-x-2">

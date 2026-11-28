@@ -16,6 +16,12 @@ export interface ServerNode {
   ramPct: number;
   uptimePct: string;
   lastSync: string;
+  /** Conexión real: URL base de la API a monitorear y su código de conexión */
+  monitorUrl?: string;
+  monitorKey?: string;
+  lastError?: string;
+  uptimeSec?: number;
+  memoryMb?: number;
 }
 
 export type ConnectionProtocol = 'VPN_IPSEC' | 'REST_TLS' | 'HL7_FHIR' | 'ERP_SYNC';

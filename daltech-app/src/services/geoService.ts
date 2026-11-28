@@ -38,25 +38,36 @@ export function parseUserAgent(): { browser: string; os: string; device: string 
   return { browser, os, device };
 }
 
-/** Intenta obtener coordenadas GPS / Wi-Fi del navegador */
-function getBrowserGPS(): Promise<{ lat: number; lon: number; accuracy: number } | null> {
+type PositionAttempt = { pos?: GeolocationPosition; denied?: boolean };
+
+function askPosition(options: PositionOptions): Promise<PositionAttempt> {
   return new Promise(resolve => {
-    if (!('geolocation' in navigator)) {
-      resolve(null);
-      return;
-    }
     navigator.geolocation.getCurrentPosition(
-      pos => {
-        resolve({
-          lat: pos.coords.latitude,
-          lon: pos.coords.longitude,
-          accuracy: Math.round(pos.coords.accuracy),
-        });
-      },
-      () => resolve(null),
-      { enableHighAccuracy: true, timeout: 6000, maximumAge: 60000 }
+      pos => resolve({ pos }),
+      err => resolve({ denied: err.code === err.PERMISSION_DENIED }),
+      options
     );
   });
+}
+
+/** Obtiene coordenadas GPS / Wi-Fi del navegador (2 intentos: alta precisión y luego normal) */
+async function getBrowserGPS(): Promise<{ lat: number; lon: number; accuracy: number } | null> {
+  if (!('geolocation' in navigator)) return null;
+
+  const first = await askPosition({ enableHighAccuracy: true, timeout: 8000, maximumAge: 0 });
+  let pos = first.pos;
+
+  if (!pos && !first.denied) {
+    const second = await askPosition({ enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 });
+    pos = second.pos;
+  }
+
+  if (!pos) return null;
+  return {
+    lat: pos.coords.latitude,
+    lon: pos.coords.longitude,
+    accuracy: Math.round(pos.coords.accuracy),
+  };
 }
 
 /** Geocodificación inversa desde coordenadas GPS vía OpenStreetMap Nominatim */
@@ -66,14 +77,14 @@ async function reverseGeocode(
 ): Promise<{ city?: string; region?: string; country?: string; country_code?: string; postal?: string } | null> {
   try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=14&addressdetails=1`,
+      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=18&addressdetails=1&accept-language=es`,
       { signal: AbortSignal.timeout(4000) }
     );
     if (!res.ok) return null;
     const data = await res.json();
     const addr = data.address || {};
     return {
-      city: addr.city || addr.town || addr.village || addr.municipality || addr.suburb,
+      city: addr.city || addr.town || addr.village || addr.municipality || addr.city_district || addr.suburb,
       region: addr.state || addr.region,
       country: addr.country,
       country_code: addr.country_code ? String(addr.country_code).toUpperCase() : undefined,
@@ -163,6 +174,23 @@ async function queryIpApiCo(targetIp?: string): Promise<Partial<GeoData> | null>
   }
 }
 
+/** Elige el valor que más proveedores coinciden en dar (en empate, gana el primero) */
+function pickMostCommon(values: Array<string | undefined>, fallback: string): string {
+  const counts = new Map<string, { n: number; label: string }>();
+  for (const v of values) {
+    if (!v || !v.trim()) continue;
+    const key = v.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const entry = counts.get(key);
+    if (entry) entry.n += 1;
+    else counts.set(key, { n: 1, label: v.trim() });
+  }
+  let best: { n: number; label: string } | null = null;
+  for (const entry of counts.values()) {
+    if (!best || entry.n > best.n) best = entry;
+  }
+  return best ? best.label : fallback;
+}
+
 /** Rastreo avanzado multi-proveedor en paralelo (ipinfo.io + ipwho.is + ipapi.co) */
 export async function lookupIPIntelligence(targetIp?: string): Promise<GeoData> {
   const results = await Promise.all([
@@ -197,8 +225,8 @@ export async function lookupIPIntelligence(targetIp?: string): Promise<GeoData> 
 
   return {
     ip: info?.ip || who?.ip || apiCo?.ip || targetIp || '0.0.0.0',
-    city: info?.city || who?.city || apiCo?.city || 'Ciudad desconocida',
-    region: info?.region || who?.region || apiCo?.region || '',
+    city: pickMostCommon([info?.city, who?.city, apiCo?.city], 'Ciudad desconocida'),
+    region: pickMostCommon([info?.region, who?.region, apiCo?.region], ''),
     country_name: countryName,
     country_code: countryCode,
     org,
@@ -209,7 +237,7 @@ export async function lookupIPIntelligence(targetIp?: string): Promise<GeoData> 
     providersChecked: valid.length,
     latitude: info?.latitude ?? who?.latitude ?? apiCo?.latitude,
     longitude: info?.longitude ?? who?.longitude ?? apiCo?.longitude,
-    accuracyMeters: 3500,
+    accuracyMeters: 5000,
     locationSource: 'IP',
   };
 }

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { 
   Tenant, 
   User, 
@@ -23,6 +23,7 @@ import { getSecurityState, logout as securityLogout } from '../services/security
 import type { LoginAttempt } from '../types/security';
 import { INITIAL_SERVERS, INITIAL_ORG_CONNECTIONS } from '../data/networkData';
 import type { ServerNode, OrgConnection, ServerStatus, ConnectionProtocol, ServerRole } from '../types/network';
+import { checkServer, cleanBaseUrl } from '../services/monitorService';
 
 interface AppContextType {
   // Theme
@@ -83,7 +84,7 @@ interface AppContextType {
   // Network & Multi-Organization Orchestration
   servers: ServerNode[];
   orgConnections: OrgConnection[];
-  addOrganization: (nombre: string, rut: string, plan: string, serverIp: string, region: string) => void;
+  addOrganization: (nombre: string, rut: string, plan: string, serverIp: string, region: string, monitorUrl?: string, monitorKey?: string) => void;
   addServerNode: (tenantId: number, name: string, role: ServerRole, region: string, ip: string, endpoint: string) => void;
   toggleServerStatus: (serverId: string) => void;
   pingAllServers: () => void;
@@ -551,7 +552,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Network & Multi-Organization Orchestration Actions
-  const addOrganization = (nombre: string, rut: string, plan: string, serverIp: string, region: string) => {
+  const addOrganization = (nombre: string, rut: string, plan: string, serverIp: string, region: string, monitorUrl?: string, monitorKey?: string) => {
+    const isReal = Boolean(monitorUrl && monitorUrl.trim() && monitorKey && monitorKey.trim());
     const newId = tenants.length > 0 ? Math.max(...tenants.map(t => t.id_tenant)) + 1 : 1;
     const newTenant: Tenant = {
       id_tenant: newId,
@@ -569,15 +571,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       role: 'CORE',
       region: region.trim() || 'Chile · Nodo Dedicado',
       ip: serverIp.trim() || `10.${40 + newId}.1.10`,
-      endpoint: `https://core.${slug}.daltech.cl`,
-      status: 'ONLINE',
-      latencyMs: Math.floor(15 + Math.random() * 20),
-      cpuPct: Math.floor(15 + Math.random() * 25),
-      ramPct: Math.floor(30 + Math.random() * 25),
+      endpoint: isReal ? cleanBaseUrl(monitorUrl as string) : `https://core.${slug}.daltech.cl`,
+      status: isReal ? 'SYNCING' : 'ONLINE',
+      latencyMs: isReal ? 0 : Math.floor(15 + Math.random() * 20),
+      cpuPct: isReal ? 0 : Math.floor(15 + Math.random() * 25),
+      ramPct: isReal ? 0 : Math.floor(30 + Math.random() * 25),
       uptimePct: '100.0%',
       lastSync: new Date().toISOString(),
+      ...(isReal
+        ? { monitorUrl: cleanBaseUrl(monitorUrl as string), monitorKey: (monitorKey as string).trim() }
+        : {}),
     };
     setServers(prev => [...prev, primaryServer]);
+    if (isReal) {
+      setTimeout(() => { void refreshRealServers(); }, 300);
+    }
   };
 
   const addServerNode = (
@@ -607,6 +615,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const toggleServerStatus = (serverId: string) => {
+    const target = servers.find(s => s.id === serverId);
+    if (target?.monitorUrl) {
+      void refreshRealServers();
+      return;
+    }
     setServers(prev =>
       prev.map(s => {
         if (s.id !== serverId) return s;
@@ -625,9 +638,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const pingAllServers = () => {
     const now = new Date().toISOString();
+    void refreshRealServers();
     setServers(prev =>
       prev.map(s => {
-        if (s.status === 'OFFLINE') return s;
+        if (s.status === 'OFFLINE' || s.monitorUrl) return s;
         const baseLat = s.status === 'DEGRADED' ? 95 : 12;
         return {
           ...s,
@@ -642,6 +656,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prev.map(c => (c.status === 'ACTIVE' ? { ...c, lastHandshake: now } : c))
     );
   };
+
+  // Consulta REAL a los servidores con código de conexión (los demás siguen simulados)
+  const serversRef = useRef<ServerNode[]>(servers);
+  useEffect(() => {
+    serversRef.current = servers;
+  }, [servers]);
+
+  const refreshRealServers = async () => {
+    const real = serversRef.current.filter(s => s.monitorUrl && s.monitorKey);
+    if (real.length === 0) return;
+    const results = await Promise.all(
+      real.map(async s => ({ id: s.id, r: await checkServer(s.monitorUrl as string, s.monitorKey as string) }))
+    );
+    const now = new Date().toISOString();
+    setServers(prev =>
+      prev.map(s => {
+        const hit = results.find(x => x.id === s.id);
+        if (!hit) return s;
+        const r = hit.r;
+        return {
+          ...s,
+          status: r.status,
+          latencyMs: r.latencyMs,
+          cpuPct: r.cpuPct ?? 0,
+          ramPct: r.ramPct ?? 0,
+          uptimeSec: r.uptimeSec,
+          memoryMb: r.memoryMb,
+          lastError: r.error,
+          lastSync: now,
+        };
+      })
+    );
+  };
+
+  useEffect(() => {
+    void refreshRealServers();
+    const id = setInterval(() => { void refreshRealServers(); }, 30000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const addOrgConnection = (
     sourceTenantId: number,
